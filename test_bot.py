@@ -1,7 +1,7 @@
 """Run: python3 test_bot.py  (auto-update only deploys a commit if this passes)"""
 import asyncio
 
-from bot import (FSBot, announce_card, fill_mentions, split_message, digest_text, fmt, latest_point, milestones_passed, open_db, parse_games, short,
+from bot import (FSBot, announce_card, feedback_embed, fill_mentions, split_message, digest_text, fmt, latest_point, milestones_passed, open_db, parse_games, short,
                  stats_card, status_card)
 
 assert parse_games("Huss game:0, Other Game: 123") == {"Huss game": 0, "Other Game": 123}
@@ -18,6 +18,15 @@ done = {"done": True, "response": {"values": [{"breakdowns": [], "dataPoints": [
 assert latest_point(done) == ("2026-11-21", 12)
 assert latest_point({"error": {"code": 2001}}) == (None, None)
 assert "D1 retention: **40.0%** (2026-11-21)" in digest_text("Huss", {"ForwardD1Retention": ("2026-11-21", 0.4)})
+
+# In-game feedback -> #feedback-inbox
+e = feedback_embed("Huss game", {"category": "Bug", "text": "circles don't register", "userId": 7, "name": "wz",
+                                 "displayName": "Jamie", "station": "Gym", "level": 5, "mode": "Medium",
+                                 "device": "Phone", "nights": 2, "time": 1796451048, "placeVersion": 120})
+assert e.title == "Bug · Huss game" and e.description == "circles don't register" and e.colour.value == 0xE24B4A
+assert "[Jamie (@wz)](https://www.roblox.com/users/7/profile)" == e.fields[0].value
+assert e.fields[1].value == "Gym Lv 5 · Medium · Phone · 2 nights this session" and e.footer.text == "Place version 120"
+assert feedback_embed("Huss game", "junk").title == "Other · Huss game"  # bad item: still posts
 
 # Components V2 views build (catches discord.py API mistakes before they reach the server)
 game = {"id": 1, "name": "Huss", "playing": 12, "visits": 3400, "favoritedCount": 5, "rootPlaceId": 99}

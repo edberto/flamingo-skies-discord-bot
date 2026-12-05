@@ -10,6 +10,8 @@
 - Every 5 min: public Roblox stats for each game -> one live "playing now" card in #playing-now,
   and a post in that game's #announcements when a game passes a visit milestone (1K, 2.5K, 5K, 10K, ...).
 - Daily at DIGEST_HOUR Asia/Jakarta: private analytics digest (Open Cloud Analytics, Beta) in #studio-stats.
+- Every minute: in-game feedback (a game's "Feedback" memory-store queue, Open Cloud) -> #feedback-inbox (admins
+  only). Games queue it themselves: Discord blocks webhooks from Roblox servers.
 - /stats: a game's card. /announce (Manage Server): studio-wide post, or with a game: in that game's
   #announcements with a Play button. /digest-now, /post-rules, /post-welcome (Manage Server):
   the last two post rules.md / welcome.md and replace their previous copy.
@@ -51,6 +53,9 @@ APP_DIR = Path(__file__).resolve().parent
 # /post-rules and /post-welcome: file in the repo -> channel (Discord's own #rules / #general), pinned?
 POSTS = {"rules": ("rules.md", "rules", False), "welcome": ("welcome.md", "general", True)}
 ANALYTICS_KEY = os.environ.get("ROBLOX_ANALYTICS_KEY", "")
+# Needs memory-store queue read + discard on the games; the analytics key is used if it has them too.
+FEEDBACK_KEY = os.environ.get("ROBLOX_FEEDBACK_KEY") or ANALYTICS_KEY
+FEEDBACK_COLOURS = {"Idea": 0xFFBE28, "Bug": 0xE24B4A, "Other": 0x9D8CC4}
 DIGEST_HOUR = int(os.environ.get("DIGEST_HOUR", "9"))
 DB_PATH = Path(os.environ.get("DB_PATH", "fs.db"))
 DEPLOY_NOTE = DB_PATH.resolve().parent / "deploy-note.txt"  # written by deploy/auto-update.sh
@@ -118,7 +123,8 @@ def layout(games):
     cats = [("🌅 FLAMINGO SKIES PIER", None, [("📢・announcements", "news", "announce"),
                                           ("🎮・playing-now", "readonly", "status"),
                                           ("🤖・bot-commands", "text", "botcmds"), (HUB, "voice", None)]),
-            ("🔒 ADMIN", "admin", [("📊・studio-stats", "text", "stats"), ("🌟・vesper-log", "text", "log")])]
+            ("🔒 ADMIN", "admin", [("📊・studio-stats", "text", "stats"), ("🌟・vesper-log", "text", "log"),
+                                   ("📬・feedback-inbox", "text", "feedback")])]
     for game in games:
         cats.append((f"🎮 {game.upper()}", game, [
             ("📢・announcements", "news", f"announce:{game}"), ("🎟️・codes", "news", None),  # staff post codes
@@ -206,6 +212,29 @@ def announce_card(title, message, game=None):
         items.append(discord.ui.ActionRow(discord.ui.Button(
             label=f"Play {game['name']}", url=f"https://www.roblox.com/games/{game['rootPlaceId']}")))
     return discord.ui.LayoutView().add_item(discord.ui.Container(*items, accent_colour=PINK))
+
+
+def feedback_embed(game_name, item):
+    """One in-game feedback item (the game's Feedback service) as an embed for #feedback-inbox."""
+    data = item if isinstance(item, dict) else {}
+    category = str(data.get("category", "Other"))
+    embed = discord.Embed(title=f"{category} · {game_name}", description=str(data.get("text", ""))[:1000],
+                          colour=FEEDBACK_COLOURS.get(category, PINK))
+    user_id, name = data.get("userId"), data.get("name") or "?"
+    shown = data.get("displayName")
+    who = f"{shown} (@{name})" if shown and shown != name else f"@{name}"
+    if user_id:
+        who = f"[{who}](https://www.roblox.com/users/{user_id}/profile)"
+    station = data.get("station")
+    playing = f"{station} Lv {data.get('level', '?')}" if station else "no station yet"
+    embed.add_field(name="Player", value=who, inline=False)
+    embed.add_field(name="Playing", value=f"{playing} · {data.get('mode') or '?'} · {data.get('device') or '?'}"
+                                          f" · {data.get('nights', 0)} nights this session", inline=False)
+    if data.get("time"):
+        embed.timestamp = datetime.fromtimestamp(int(data["time"]), timezone.utc)
+    if data.get("placeVersion"):
+        embed.set_footer(text=f"Place version {data['placeVersion']}")
+    return embed
 
 
 def digest_text(name, results):
@@ -405,6 +434,7 @@ class FSBot(discord.Client):
         self.stats_loop.start()
         self.digest_loop.start()
         self.backup_loop.start()
+        self.feedback_loop.start()
 
     async def close(self):
         if self.http_session:
@@ -448,7 +478,54 @@ class FSBot(discord.Client):
             log.warning("analytics %s for %s: %s", metric, universe_id, data["error"])
         return latest_point(data)
 
+    async def read_feedback(self, universe_id):
+        """Up to 10 queued feedback items and the read id that removes them (Open Cloud memory-store queue).
+        The live API names the fields queueItems/id; the published schema says items/readId: accept both."""
+        base = f"https://apis.roblox.com/cloud/v2/universes/{universe_id}/memory-store/queues/Feedback/items"
+        headers = {"x-api-key": FEEDBACK_KEY}
+        async with self.http_session.get(f"{base}:read", params={"count": "10", "invisibilityWindow": "60s"},
+                                         headers=headers) as r:
+            if r.status >= 400:
+                raise RuntimeError(f"read {r.status}: {(await r.text())[:200]}")
+            body = await r.json()
+        items = body.get("queueItems") or body.get("items") or []
+        return [i.get("data") for i in items], body.get("id") or body.get("readId")
+
+    async def discard_feedback(self, universe_id, read_id):
+        url = (f"https://apis.roblox.com/cloud/v2/universes/{universe_id}"
+               "/memory-store/queues/Feedback/items:discard")
+        async with self.http_session.post(url, json={"readId": read_id}, headers={"x-api-key": FEEDBACK_KEY}) as r:
+            if r.status >= 400:
+                raise RuntimeError(f"discard {r.status}: {(await r.text())[:200]}")
+
     # --- loops ----------------------------------------------------------------------------
+    @tasks.loop(minutes=1)
+    async def feedback_loop(self):
+        channel = self.channel("feedback")
+        if not channel or not FEEDBACK_KEY:
+            return
+        for name, uid in GAMES.items():
+            if not uid:
+                continue
+            try:
+                items, read_id = await self.read_feedback(uid)
+                if not items:
+                    continue
+                for item in items:  # posted before the discard: a failure leaves them queued for next time
+                    await channel.send(embed=feedback_embed(name, item),
+                                       allowed_mentions=discord.AllowedMentions.none())
+                if read_id:
+                    await self.discard_feedback(uid, read_id)
+            except Exception as e:
+                log.exception("feedback for %s", name)
+                if self.get("feedback:warned") != str(date.today()):  # at most one warning a day
+                    self.put("feedback:warned", date.today())
+                    await self.bot_log(f"**Feedback ({name}) failed:** `{type(e).__name__}: {e}`"[:300])
+
+    @feedback_loop.before_loop
+    async def _wait_feedback(self):
+        await self.wait_until_ready()
+
     @tasks.loop(minutes=5)
     async def stats_loop(self):
         await self.post_deploy_note()
