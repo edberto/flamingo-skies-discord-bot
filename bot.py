@@ -484,7 +484,9 @@ class FSBot(discord.Client):
         base = f"https://apis.roblox.com/cloud/v2/universes/{universe_id}/memory-store/queues/Feedback/items"
         headers = {"x-api-key": FEEDBACK_KEY}
         async with self.http_session.get(f"{base}:read", params={"count": "10", "invisibilityWindow": "60s"},
-                                         headers=headers) as r:
+                                         headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
+            if r.status == 404:  # an empty queue answers 404 "Queue items not found"
+                return [], None
             if r.status >= 400:
                 raise RuntimeError(f"read {r.status}: {(await r.text())[:200]}")
             body = await r.json()
@@ -509,6 +511,7 @@ class FSBot(discord.Client):
                 continue
             try:
                 items, read_id = await self.read_feedback(uid)
+                self.feedback_fails = 0
                 if not items:
                     continue
                 for item in items:  # posted before the discard: a failure leaves them queued for next time
@@ -517,10 +520,13 @@ class FSBot(discord.Client):
                 if read_id:
                     await self.discard_feedback(uid, read_id)
             except Exception as e:
+                # A single timeout is just Roblox being slow: it's retried next minute. Only a problem that
+                # lasts (5 tries in a row) is worth a line in #vesper-log, and at most once a day.
                 log.exception("feedback for %s", name)
-                if self.get("feedback:warned") != str(date.today()):  # at most one warning a day
+                self.feedback_fails = getattr(self, "feedback_fails", 0) + 1
+                if self.feedback_fails >= 5 and self.get("feedback:warned") != str(date.today()):
                     self.put("feedback:warned", date.today())
-                    await self.bot_log(f"**Feedback ({name}) failed:** `{type(e).__name__}: {e}`"[:300])
+                    await self.bot_log(f"**Feedback ({name}) failing for 5+ min:** `{type(e).__name__}: {e}`"[:300])
 
     @feedback_loop.before_loop
     async def _wait_feedback(self):
