@@ -25,6 +25,8 @@ import re
 import sqlite3
 import subprocess
 import time
+import urllib.error
+import urllib.request
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -235,6 +237,19 @@ def feedback_embed(game_name, item):
     if data.get("placeVersion"):
         embed.set_footer(text=f"Place version {data['placeVersion']}")
     return embed
+
+
+def open_cloud(method, path, payload=None):
+    """(status, body) of one Open Cloud call with the feedback key. Plain urllib, like curl: the same calls
+    through the bot's aiohttp session timed out on the server while curl answered in 0.2 s."""
+    req = urllib.request.Request("https://apis.roblox.com" + path, method=method,
+                                 data=json.dumps(payload).encode() if payload is not None else None,
+                                 headers={"x-api-key": FEEDBACK_KEY, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
 
 
 def digest_text(name, results):
@@ -481,24 +496,23 @@ class FSBot(discord.Client):
     async def read_feedback(self, universe_id):
         """Up to 10 queued feedback items and the read id that removes them (Open Cloud memory-store queue).
         The live API names the fields queueItems/id; the published schema says items/readId: accept both."""
-        base = f"https://apis.roblox.com/cloud/v2/universes/{universe_id}/memory-store/queues/Feedback/items"
-        headers = {"x-api-key": FEEDBACK_KEY}
-        async with self.http_session.get(f"{base}:read", params={"count": "10", "invisibilityWindow": "60s"},
-                                         headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as r:
-            if r.status == 404:  # an empty queue answers 404 "Queue items not found"
-                return [], None
-            if r.status >= 400:
-                raise RuntimeError(f"read {r.status}: {(await r.text())[:200]}")
-            body = await r.json()
-        items = body.get("queueItems") or body.get("items") or []
-        return [i.get("data") for i in items], body.get("id") or body.get("readId")
+        status, body = await asyncio.to_thread(
+            open_cloud, "GET", f"/cloud/v2/universes/{universe_id}/memory-store/queues/Feedback/items:read"
+                               "?count=10&invisibilityWindow=60s")
+        if status == 404:  # an empty queue answers 404 "Queue items not found"
+            return [], None
+        if status >= 400:
+            raise RuntimeError(f"read {status}: {body[:200]}")
+        data = json.loads(body)
+        items = data.get("queueItems") or data.get("items") or []
+        return [i.get("data") for i in items], data.get("id") or data.get("readId")
 
     async def discard_feedback(self, universe_id, read_id):
-        url = (f"https://apis.roblox.com/cloud/v2/universes/{universe_id}"
-               "/memory-store/queues/Feedback/items:discard")
-        async with self.http_session.post(url, json={"readId": read_id}, headers={"x-api-key": FEEDBACK_KEY}) as r:
-            if r.status >= 400:
-                raise RuntimeError(f"discard {r.status}: {(await r.text())[:200]}")
+        status, body = await asyncio.to_thread(
+            open_cloud, "POST", f"/cloud/v2/universes/{universe_id}/memory-store/queues/Feedback/items:discard",
+            {"readId": read_id})
+        if status >= 400:
+            raise RuntimeError(f"discard {status}: {body[:200]}")
 
     # --- loops ----------------------------------------------------------------------------
     @tasks.loop(minutes=1)
