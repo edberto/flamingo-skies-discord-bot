@@ -31,7 +31,6 @@ from datetime import date, datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import tasks
@@ -239,12 +238,14 @@ def feedback_embed(game_name, item):
     return embed
 
 
-def open_cloud(method, path, payload=None):
-    """(status, body) of one Open Cloud call with the feedback key. Plain urllib, like curl: the same calls
-    through the bot's aiohttp session timed out on the server while curl answered in 0.2 s."""
-    req = urllib.request.Request("https://apis.roblox.com" + path, method=method,
-                                 data=json.dumps(payload).encode() if payload is not None else None,
-                                 headers={"x-api-key": FEEDBACK_KEY, "Content-Type": "application/json"})
+def roblox(method, url, payload=None, key=None):
+    """(status, body) of one Roblox web call. Plain urllib, like curl: on the server every aiohttp request to
+    Roblox (Games API, Open Cloud) timed out while curl answered in 0.2 s. Blocking: call via asyncio.to_thread."""
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["x-api-key"] = key
+    req = urllib.request.Request(url, method=method, headers=headers,
+                                 data=json.dumps(payload).encode() if payload is not None else None)
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             return r.status, r.read().decode()
@@ -302,7 +303,6 @@ class FSBot(discord.Client):
         super().__init__(intents=discord.Intents.default())  # no privileged intents
         self.tree = app_commands.CommandTree(self)
         self.db = open_db()
-        self.http_session = None
         self.last_room = {}  # member id -> when we last made them a room
 
     def get(self, k):
@@ -441,7 +441,6 @@ class FSBot(discord.Client):
             log.exception("couldn't read the deploy note")
 
     async def setup_hook(self):
-        self.http_session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
         register_commands(self)
         guild = discord.Object(GUILD_ID)
         self.tree.copy_global_to(guild=guild)
@@ -451,11 +450,6 @@ class FSBot(discord.Client):
         self.backup_loop.start()
         self.feedback_loop.start()
 
-    async def close(self):
-        if self.http_session:
-            await self.http_session.close()
-        await super().close()
-
     # --- Roblox ---------------------------------------------------------------------------
     async def fetch_games(self):
         """{universe_id: Games API row} for every configured, published game (public API, no key)."""
@@ -463,32 +457,33 @@ class FSBot(discord.Client):
         if not ids:
             return {}
         url = "https://games.roblox.com/v1/games?universeIds=" + ",".join(map(str, ids))
-        async with self.http_session.get(url) as r:
-            r.raise_for_status()
-            return {g["id"]: g for g in (await r.json())["data"]}
+        status, body = await asyncio.to_thread(roblox, "GET", url)
+        if status >= 400:
+            raise RuntimeError(f"Games API {status}")
+        return {g["id"]: g for g in json.loads(body)["data"]}
 
     async def fetch_icon(self, universe_id):
         url = f"https://thumbnails.roblox.com/v1/games/icons?universeIds={universe_id}&size=512x512&format=Png"
         try:
-            async with self.http_session.get(url) as r:
-                data = (await r.json())["data"]
-                return data[0]["imageUrl"] if data and data[0].get("state") == "Completed" else None
+            _, body = await asyncio.to_thread(roblox, "GET", url)
+            data = json.loads(body)["data"]
+            return data[0]["imageUrl"] if data and data[0].get("state") == "Completed" else None
         except Exception:
             return None
 
     async def query_metric(self, universe_id, metric, start, end):
-        headers = {"x-api-key": ANALYTICS_KEY}
         base = "https://apis.roblox.com/analytics-query-api/"
         body = {"metric": metric, "granularity": "OneDay",
                 "startTime": f"{start}T00:00:00Z", "endTime": f"{end}T00:00:00Z"}
-        async with self.http_session.post(f"{base}v1/universes/{universe_id}/metrics", json=body, headers=headers) as r:
-            data = await r.json()
+        _, text = await asyncio.to_thread(roblox, "POST", f"{base}v1/universes/{universe_id}/metrics", body,
+                                          ANALYTICS_KEY)
+        data = json.loads(text)
         for _ in range(30):  # slow queries come back done=false with a path to poll
             if data.get("done") or "error" in data:
                 break
             await asyncio.sleep(2)
-            async with self.http_session.get(base + data["path"], headers=headers) as r:
-                data = await r.json()
+            _, text = await asyncio.to_thread(roblox, "GET", base + data["path"], None, ANALYTICS_KEY)
+            data = json.loads(text)
         if "error" in data:
             log.warning("analytics %s for %s: %s", metric, universe_id, data["error"])
         return latest_point(data)
@@ -497,8 +492,8 @@ class FSBot(discord.Client):
         """Up to 10 queued feedback items and the read id that removes them (Open Cloud memory-store queue).
         The live API names the fields queueItems/id; the published schema says items/readId: accept both."""
         status, body = await asyncio.to_thread(
-            open_cloud, "GET", f"/cloud/v2/universes/{universe_id}/memory-store/queues/Feedback/items:read"
-                               "?count=10&invisibilityWindow=60s")
+            roblox, "GET", f"https://apis.roblox.com/cloud/v2/universes/{universe_id}/memory-store/queues/Feedback"
+                           "/items:read?count=10&invisibilityWindow=60s", None, FEEDBACK_KEY)
         if status == 404:  # an empty queue answers 404 "Queue items not found"
             return [], None
         if status >= 400:
@@ -509,8 +504,8 @@ class FSBot(discord.Client):
 
     async def discard_feedback(self, universe_id, read_id):
         status, body = await asyncio.to_thread(
-            open_cloud, "POST", f"/cloud/v2/universes/{universe_id}/memory-store/queues/Feedback/items:discard",
-            {"readId": read_id})
+            roblox, "POST", f"https://apis.roblox.com/cloud/v2/universes/{universe_id}/memory-store/queues/Feedback"
+                            "/items:discard", {"readId": read_id}, FEEDBACK_KEY)
         if status >= 400:
             raise RuntimeError(f"discard {status}: {body[:200]}")
 
