@@ -37,6 +37,8 @@ A game with universe ID `0` is a placeholder: it shows "Not published yet" and t
 ## 2. Roblox key (3 min)
 Creator Dashboard → **Credentials → API Keys → Create API Key**. Add **universe-analytics** with only `universe.analytics:read`, on your games only. Paste it as `ROBLOX_ANALYTICS_KEY`. You can leave it empty until a game is published.
 
+In-game feedback (`#feedback-inbox`): a key with **memory-store** → `memory-store.queue:dequeue` and `memory-store.queue:discard` on the games, as `ROBLOX_FEEDBACK_KEY` (or add those to the analytics key). The game must be in `GAMES` with its real universe ID.
+
 ## 3. Server: next to the clan bot
 SSH into the VM (same one as `clanbot`). Upload `deploy/setup.sh`, then:
 ```bash
